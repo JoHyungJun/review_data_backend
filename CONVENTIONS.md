@@ -75,40 +75,59 @@
 
 
 
-## 5. DTO 및 API 명세
+## 5. DTO, 사용자 API 및 Kafka 계약
 
-### ETL 프로젝트와 연동
+### ETL 저장소 기준
 
-Python ETL 프로젝트의 가장 최신 코드가 반영된 `develop` 브랜치의 내용을 기준하며,
-필요하다면 저장소 (https://github.com/JoHyungJun/review_data_etl_pipeline) 에서 코드를 확인하고 컨벤션을 확인하여 해당 문서를 갱신할 수 있습니다.
+Python ETL 연동 정보를 갱신할 때는 저장소 `https://github.com/JoHyungJun/review_data_etl_pipeline`의 최신 `develop` 코드를 기준으로 확인하고, 조사 시점의 커밋을 기록합니다. ETL의 Python 구현 관행을 Spring 코드 규칙으로 가져오지는 않습니다.
 
-하위 요소들은 현시점 기준 참고사항의 정보들이며, 그 외의 정보 혹은 상세 정보의 경우 ETL 코드에 접근하여 확인하여야 합니다.
+현재 확인 기준은 ETL `develop` 커밋 `18a798d26912ccb440cd5cf7e156bc33d50fb293`입니다 (2026-12-15 확인).
 
-- 엔드포인트: `POST /pipeline`
-- 요청 본문: `common_config`, `configs`
-- 성공 응답: 실행 정보와 `datas`를 포함합니다.
-- `datas` 항목에는 플랫폼, 상태, 메시지, `final_output_path`가 포함됩니다.
-- 확인된 상태 값은 `SUCCESS`, `SKIPPED`입니다.
-- ETL 은 오류 종류에 따라 HTTP 상태 코드와 `message` 필드를 사용합니다.
-- ETL API 응답의 `final_output_path`는 현재 코드에서 문자열 경로로 반환됩니다. **개발자 승인된 연동 결정:** Python ETL 프로젝트에서 구현할 최종 계약은 S3 경로(URI)입니다. 현재 ETL 구현이 이미 S3 URI를 반환한다고 간주하지 않습니다.
+- 배포 기본 진입점은 `APP_ENV=deploy`일 때 `DeployKafkaApplication`을 실행합니다.
+- 코드 구조는 `entry`가 실행 환경과 API/Kafka 진입 어댑터를 구성하고, `domain`이 플랫폼별 pipeline, `process`가 ingest/preprocess/postprocess/finalize 동작, `core`가 공통 추상화·설정·저장소·bootstrap을 제공하며, `factory`가 설정에 따라 pipeline을 조립하는 형태입니다. `util`, `config`, `error`가 횡단 지원을 담당합니다.
+- `entry/deploy/module/kafka`에는 Kafka 애플리케이션, runner, DTO, config, adapter가 있고, `entry/deploy/module/api`에는 FastAPI 객체, runner, router, DTO/adapter가 남아 있습니다. 현재 공통 `entry.application`의 deploy 분기는 Kafka 실행으로 연결됩니다.
+- Kafka 요청 topic은 `pipeline-request`, 응답 topic은 `pipeline-response`이며 ETL consumer group은 `pipeline-group_id`입니다. 이 값들은 ETL 코드의 상수이며 Spring 설정과 일치시켜야 합니다.
+- Kafka 값은 UTF-8 JSON 문자열입니다. 요청 DTO는 `job_id`와 `payload`를 가지며, payload는 `common_config`와 섹션별 `configs`를 포함합니다.
+- 한 ETL 요청의 `configs`에는 여러 플랫폼 설정을 함께 담을 수 있습니다. `configs`에서 플랫폼 section 자체가 빠지면 ETL pipeline builder는 예외 없이 그 플랫폼을 제외하며 응답 결과 항목도 만들지 않습니다. section은 있지만 필수 내부 값(token/cookie 등)이 누락되면 현재 ETL은 `ConfigNotAvailableError`를 발생시키고 builder가 이를 잡아 경고 후 pipeline을 제외하므로, 이 경우도 현재 Kafka 응답에 `FAILED` 또는 `SKIPPED` 항목이 남지 않을 수 있습니다. `SKIPPED` 결과는 pipeline 실행 중 이 예외가 발생하는 경로에서 추가됩니다. Spring은 section 부재와 불완전 설정을 구분하고, 불완전 설정은 발행 전 검증하거나 ETL 응답 계약을 보완해야 합니다.
+- `common_config` 필드는 `shopping_mall_name`, `export_id`, `start_date`, `start_time`, `end_date`, `end_time`입니다. 테스트 JSON에서 날짜는 `YYYY-MM-DD`, 시간은 `HH:MM:SS`로 확인됩니다.
+- 성공 응답은 `job_id`, 최상위 `status=SUCCESS`, `payload`를 포함합니다. 실패 응답은 `job_id`, 최상위 `status=FAILED`, `payload.message`를 포함합니다. 성공 payload의 플랫폼 결과 상태는 `SUCCESS`, `SKIPPED`, `FAILED`입니다. ETL runner는 pipeline 실행 중 플랫폼 실패를 결과 항목에 기록하면서 최상위 응답을 `SUCCESS`로 반환할 수 있으므로 Spring은 두 수준을 모두 확인해야 합니다. 설정 누락으로 builder 단계에서 제외된 플랫폼은 결과 목록에 없을 수 있습니다.
+- ETL 배포 pipeline은 최종 산출물을 S3에 Parquet으로 기록합니다. `S3_BUCKET_NAME`, `S3_ROOT_PATH`는 ETL 저장 설정이고, `S3_SENTIMENT_MODEL_URI`는 별도의 모델 bootstrap 입력입니다.
+- 현 코드의 성공 결과 `final_output_path`는 `pipeline.get_final_output_path()` 문자열입니다. S3 SaveSpec의 `get_full_path()`는 bucket 없는 object key를 만들고 S3 저장소는 bucket/key를 분리해 사용합니다. 따라서 현재 응답값을 full `s3://bucket/key` URI라고 간주하지 않습니다.
+- 현재 object key는 `S3_ROOT_PATH / shopping_mall_name / platform / period / filename`으로 만들어집니다. 프로젝트에서는 `shopping_mall_name`을 tenant와 같은 식별자로 사용해 경로를 구성하고, Spring 회원가입에서 받은 문자열을 ETL `common_config.shopping_mall_name`에도 그대로 전달합니다. job ID는 S3 경로에 넣지 않으며 ETL local 실행도 이를 요구하지 않습니다. 같은 key를 저장할 때 ETL은 기존 Parquet을 읽어 병합하고 `overwrite=False`라 중복 review ID에서는 기존 행이 우선합니다. 따라서 같은 ID의 갱신 내용이 반영되지 않을 수 있고, 동시 read-merge-write에서 한 writer의 변경이 유실될 수 있습니다. 정확한 중복 API 요청 차단은 일부 반복을 방지하지만, 부분 중복 요청의 S3 동시성은 별도 미결입니다.
+- ETL 설정상 현재 export는 VReview이며 리뷰 결과 필드에는 처리된 리뷰 ID와 리뷰 데이터가 포함됩니다. 현재 확인한 결과 필드에서 플랫폼 원본 리뷰 ID가 별도 보존되는 것으로 확인되지 않았습니다. Spring은 ETL review ID와 tenant/platform 복합 키를 중복 판정에 사용하는 방향이며, 해시 ID 충돌의 잔여 위험을 수용합니다.
+- FastAPI 배포 모듈은 유지되어 있으나 `src/entry/application.py`의 deploy 경로는 Kafka 애플리케이션을 실행합니다. FastAPI는 현재 Spring-ETL 간 기본 연동 경로가 아닙니다.
 
-### 요청 및 응답 필드
+### Kafka 및 ETL 연동 규칙
 
-- 요청의 `common_config`에는 `shopping_mall_name`, `export_id`, `start_date`, `start_time`, `end_date`, `end_time`이 포함됩니다.
-- 요청의 `configs`는 설정 섹션 이름을 키로 하는 객체 맵입니다. 섹션별 필드와 필수 여부는 ETL 설정 명세에서 확인합니다.
-- 성공 응답의 `datas`는 플랫폼별 실행 결과 목록이며, 각 항목은 `platform`, `status`, `message`, `final_output_path`를 포함합니다. 확인된 `status` 값은 `SUCCESS`, `SKIPPED`입니다.
-- ETL의 확인된 오류 응답은 `message`를 포함합니다. 현재 ETL 구현은 외부 스크래핑 API 인증 만료에 `401`, 설정 값 오류에 `400`, 그 밖의 예외에 `500`을 반환합니다.
-- 실제 JSON의 날짜·시간 직렬화, 필드 nullable/required 여부, Spring이 S3 URI를 읽는 접근 권한과 다운로드 방식은 구현 시 계약 테스트 및 통합 설계로 확인합니다.
+- Spring은 수집 요청을 Kafka 요청 topic에 발행하고 ETL 결과 topic을 구독하는 방향입니다. ETL의 현재 요청/응답 JSON은 참고 기준이며, Spring DTO와 필드 호환성을 계약 테스트로 확인합니다.
+- DB의 parent와 child는 전체 수집 요청을 식별하는 동일한 UUID `job_id`를 공유하고, 각 DB 행은 별도 내부 ID와 child의 nullable `parent_id`로 구분합니다. ETL Kafka `job_id`는 요청/응답 상관관계용으로 child별 고유 UUID를 사용하고 DB의 공유 수집 `job_id`에 연결하는 방안을 권장합니다. 어떤 계층에서 이 child 상관관계 ID를 생성·저장할지는 구현 시 정합니다. 이 ID를 S3 object key에 넣거나 ETL local 실행에 요구하지 않습니다.
+- `shopping_mall_name`은 tenant 식별 문자열로 Java `String`으로 다룹니다. 1~30자의 소문자 ASCII와 underscore만 허용하고 underscore만으로 된 값은 거부하며, 가입 후 변경하지 않습니다. tenant 단독 PK를 쓰지 않고 별도 내부 ID와 UNIQUE 제약을 권장합니다. 회원가입은 우선 단순하게 구현하고 회원과 tenant의 연결은 후속 작업으로 미룹니다.
+- 완전히 동일한 요청은 새 task 행을 만들지 않고 중복 오류로 거절하는 방향입니다. 이전 요청이 `FAILED`인 경우 재요청은 허용하지 않고 요청 실패로 처리합니다. `SUCCESS` 중복의 응답 형식은 미결입니다. 진행 중 status를 조회해 부분 기간 중복 요청을 막지는 않습니다. DB에 저장된 리뷰 날짜를 기준으로 누락분을 계산하고 리뷰 유일 키/upsert로 중복 저장을 방어합니다.
+- parent/child 상태는 실패한 플랫폼이 하나라도 있으면 최종 `FAILED`로 처리합니다. child 실패는 다른 child나 플랫폼 실행을 중단시키지 않습니다. parent는 모든 child/플랫폼 처리가 끝날 때까지 `RUNNING`을 유지하고, 마지막 완료 처리에서 최종 집계합니다.
+- parent 최종 집계는 child 결과 저장·상태 변경과 같은 DB 트랜잭션으로 수행하고 parent row lock 또는 동등한 원자적 동기화를 적용하는 방안을 권장합니다. 트랜잭션 실패 시 변경을 rollback하고 Kafka offset을 commit하지 않아 재전달되게 합니다. DB commit 후 offset commit이 실패하면 이미 terminal인 child를 멱등 처리합니다. retry 소진 후에는 durable DLT/복구 consumer와 오래 `RUNNING`인 요청의 reconciliation이 필요하며, 세부 fallback 정책은 미결입니다.
+- DB 상태 기록, Kafka 발행, S3 읽기, Kafka offset commit은 하나의 일반 애플리케이션 트랜잭션으로 원자화되지 않습니다. 단일 PostgreSQL과 Kafka를 쓰는 계획에서는 요청 DB 기록과 Kafka 발행을 연결하는 transactional outbox를 우선 권장합니다. Saga는 여러 독립 서비스 간 보상 동작이 필요할 때 검토하며 현재 기본 선택은 아닙니다. 결과 처리에서는 리뷰 upsert와 child/parent/coverage 상태 변경을 한 DB 트랜잭션으로 묶고 DB commit 이후 Kafka offset을 commit합니다. 재전달은 멱등해야 합니다.
+- parent 상태 집계는 child 처리와 같은 DB 트랜잭션에서 수행하고, 동시 완료 race를 막기 위한 parent row lock 또는 이에 준하는 원자적 집계를 사용합니다. child 실패가 다른 child를 멈추게 하지는 않으며, 모든 child가 terminal 상태가 된 뒤 하나라도 실패가 있으면 parent를 `FAILED`로 확정합니다. FAILED 요청의 재요청은 허용하지 않습니다. Kafka 전달 재시도와 DLT 복구 절차는 별도로 정합니다.
+- 원 요청의 정확한 날짜/시간은 보존하고 ETL에는 경계 날짜 전체(`00:00`~`23:59`)를 요청합니다. 리뷰 row가 하나라도 있는 날짜는 이미 수집된 것으로 보고, row가 없는 날짜는 빈 결과인지 미수집인지 구분하지 않고 다음 요청에서 다시 수집합니다. 별도 coverage 저장으로 빈 날짜 재수집을 건너뛰지 않는 방향이 확정되었습니다. 이 휴리스틱은 과거 부분 수집이 있으면 날짜 전체를 완료로 오인할 수 있는 잔여 위험을 가집니다.
+- 현재 ETL 코드의 `final_output_path`는 bucket 없는 object key입니다. Spring 환경의 bucket 설정과 결합해 S3 객체에 접근하는 방향을 제안합니다. Bucket 환경변수명과 권한 정책은 Spring 설정/운영 계약으로 정하고, ETL DTO를 full URL로 바꿀지는 별도 합의 없이는 확정하지 않습니다.
+- Spring은 사용자 요청의 최상위 수집 상태와 각 플랫폼 결과 상태를 모두 해석합니다. Kafka record 소비 후 사용자별 GET 조회를 제공하려면 상태를 Spring DB에 영속화하는 방식을 제안합니다. Kafka record 자체를 조회 원장으로 취급하지 않습니다.
+- ETL consumer는 결과 발행 후 요청 offset을 commit하고, Spring 측에서도 DB 저장을 포함한 처리가 완료된 뒤 offset을 commit하는 방향으로 합의했습니다. 이 순서는 재전달 가능성이 있으므로 DB 저장은 같은 결과를 다시 받아도 안전한 idempotent 동작이어야 합니다.
+- ETL 요청은 하나의 연속 구간을 받으므로 child 단위는 날짜별 누락 플랫폼 집합이 같은 연속 구간입니다. 여러 플랫폼이 같은 날짜 구간에서 모두 누락되면 하나의 record에 그 플랫폼 설정을 함께 넣습니다. 일부 플랫폼만 누락된 구간에는 해당 플랫폼 설정만 넣고, 누락 구간이 달라지면 별도 child/record로 나눕니다. ETL 응답은 플랫폼별 결과를 child에 연결해 처리합니다. child 상관관계 ID와 늦게 도착한 리뷰 재수집 규칙은 구현 시 구체화합니다.
+- credential은 사용자 요청마다 Spring이 받아 ETL에 전달하는 방향입니다. Ably token과 Coupang cookie를 로그나 평문 영속 저장소에 남기지 않고, TLS·Kafka ACL 등 전송 및 접근 통제를 마련해야 합니다. Ably OAuth redirect/localStorage 자동 추출은 공식 제공 방식과 보안 흐름을 검증하기 전까지 확정하지 않습니다.
+- `(shopping_mall_name, platform, review_id)` 조합을 리뷰 중복 판정의 유일 키로 사용합니다. 물리 PK는 이 복합 PK 또는 별도 surrogate PK와 세 컬럼 UNIQUE 제약 중에서 선택할 수 있습니다. ETL review ID의 충돌 위험은 수용합니다. 같은 키의 리뷰 내용이 바뀌면 변경 전/후를 기록하는 방향이며, 일반 로그보다 접근 제한·보존기간이 있는 감사 테이블을 권장합니다. 감사 기록은 같은 키의 내용 변경을 남기며 원본 ID가 없으면 실제 수정과 hash 충돌을 구별하지는 못합니다.
+- 요청 상태 GET API와 실제 리뷰 데이터 GET API는 분리합니다. 상태 API는 parent 상태를 반환합니다. 리뷰 데이터 GET은 child나 산출 파일 단위가 아니라 DB에서 원래 요청의 전체 날짜/시간 범위를 필터링하여 반환합니다. 필터·권한·페이지네이션 세부 계약은 별도 결정입니다.
+- 현재 VReview 구조를 관계형 테이블로 저장하고 vector 데이터를 별도 테이블로 두는 방안은 목표 수준입니다. 향후 export별 스키마 처리 방식(별도 테이블, 공통 컬럼+JSONB, base+상세 테이블)은 미결입니다. PostgreSQL 안에서 관계형 데이터와 vector 확장을 함께 운영할 수 있으므로 현재 NoSQL 도입은 전제하지 않습니다.
+- 저장 후 발행하는 Kafka 이벤트는 사용자가 후순위로 두었습니다. 첫 수집·저장 흐름 이후 별도 계약으로 다루고, 이번 초기 메시지 계약의 확정 항목으로 간주하지 않습니다.
+- ETL이 S3에 기록하는 포맷은 현 설정상 Parquet입니다. 열 스키마, 객체 key 규칙, 파일 크기·분할 및 Spring 측 읽기 라이브러리는 계약 확인 후 구현합니다.
+- ETL의 Kafka runner 테스트는 로컬 `localhost:9092` broker에 테스트 topic을 만들고 요청/응답을 확인하며, broker 접속이 안 되면 해당 테스트를 skip하도록 작성되어 있습니다. 이는 ETL 테스트 방식에 대한 관찰이며 Spring 테스트 환경 선택을 뜻하지 않습니다.
+- Kafka topic 이름은 ETL 코드에서 확인한 기본값을 Spring 설정에 반영할 수 있지만, 양쪽에서 설정 가능 여부와 환경별 topic 운영 규칙은 별도 결정 사항입니다.
+- ETL API 응답을 Spring 사용자 API 응답에 그대로 노출하지 않습니다. Spring 사용자 REST API가 제공될 경우 그 계약은 별도로 정의합니다.
 
 ### 기본 컨벤션
 
-- 외부 API 요청·응답 모델과 내부 도메인 모델은 역할이 다르면 분리합니다.
-- 모든 계층에 DTO를 기계적으로 만들거나 불필요한 변환 객체를 추가하지 않습니다.
-- 외부 API 계약에는 필드명, 자료형, 필수 여부, 날짜·시간 형식, 상태 값 및 오류 응답을 명시합니다.
-- JSON 직렬화·역직렬화 형식은 실제 계약과 예시 payload 를 기준으로 검증합니다.
-- ETL 의 내부 응답을 backend 사용자 API 에 그대로 노출하지 않습니다.
-- API 계약 변경은 호출자와의 호환성에 미치는 영향을 검토하고 필요한 승인을 받습니다.
-- API 명세와 계약 테스트가 도입되면 구현과 함께 갱신합니다.
+- 외부 메시지 DTO, 사용자 REST API DTO 및 내부 도메인 모델은 역할이 다르면 분리합니다.
+- 메시지 계약에는 topic, key, payload schema, 필수/nullable 필드, 직렬화, 상태, 오류, 상관관계 ID 및 호환성 규칙을 기록합니다.
+- JSON 직렬화/역직렬화는 실제 payload 예시와 계약 테스트로 검증합니다.
+- API 또는 메시지 계약 변경은 producer와 consumer 양쪽 영향 및 호환성을 검토한 뒤 진행합니다.
 
 
 
@@ -123,7 +142,7 @@ Python ETL 프로젝트의 가장 최신 코드가 반영된 `develop` 브랜치
 - 외부 입력은 적절한 경계에서 검증하고, 업무 규칙에 필요한 검증은 해당 규칙을 담당하는 계층에서도 보장합니다.
 - 같은 검증을 여러 계층에 불필요하게 중복 구현하지 않습니다.
 - 외부 시스템 오류를 처리할 때는 재시도 가능성과 중복 실행의 위험을 함께 고려합니다.
-- 공통 예외 계층, 전역 예외 처리기, HTTP 상태 코드 및 오류 응답 형식은 첫 API 설계 시 결정합니다.
+- 공통 예외 계층, 사용자 HTTP 오류 응답 및 Kafka 실패 메시지 처리는 각 경계의 계약을 정할 때 결정합니다.
 - 커스텀 예외 클래스를 활용할 수 있으며, 예외 메세지에 개발자가 명확히 이해할 수 있도록 정보를 담아야 합니다.
 
 
@@ -139,7 +158,7 @@ Python ETL 프로젝트의 가장 최신 코드가 반영된 `develop` 브랜치
 - 테스트가 실제 외부 서비스나 공유 환경에 의도치 않은 요청을 보내거나 데이터를 변경하지 않도록 합니다.
 - 테스트가 실행되지 않았다면 성공한 것으로 보고하지 않습니다. 실행한 명령과 결과, 실행하지 못한 검증을 구분합니다.
 - 최소한 관련 테스트를 수행하고, 변경 범위에 따라 전체 테스트 및 Gradle 빌드를 수행합니다.
-- DB·Kafka 테스트 전략, 테스트 컨테이너 사용 여부 및 외부 의존성 격리 방식은 해당 인프라를 도입할 때 및 기능 개발 시점에서 결정합니다.
+- DB·Kafka 테스트 전략, 테스트 컨테이너 사용 여부 및 외부 의존성 격리 방식은 실제 통합 기능에 맞춰 결정합니다.
 
 
 
@@ -151,6 +170,8 @@ Python ETL 프로젝트의 가장 최신 코드가 반영된 `develop` 브랜치
 - 비밀번호, API token, private key 등 비밀값을 저장소에 커밋하지 않으며, `.gitignore` 을 활용할 수 있습니다.
 - 예제 설정에는 실제 비밀값 대신 설명 가능한 placeholder 를 사용합니다.
 - 환경변수 이름은 별도 합의가 없다면 `UPPER_SNAKE_CASE` 를 사용합니다.
+- ETL Kafka 배포에서 확인된 설정명은 `KAFKA_BOOTSTRAP_SERVERS`, `S3_BUCKET_NAME`, `S3_ROOT_PATH`, `S3_SENTIMENT_MODEL_URI`입니다. Spring 측 변수명은 별도 설정으로 관리하고 실제 배포 환경과 맞춥니다.
+- `application.yaml`의 `app.integration.etl.kafka` 항목은 ETL의 현재 topic 이름을 반영한 연동 설정 초안입니다. bootstrap 주소 기본값은 로컬 `localhost:9092`, topic 기본값은 ETL 코드와 동일하며, Spring 응답 consumer group의 `review-data-backend` 기본값은 ETL consumer와 분리하기 위한 제안입니다. 결과 bucket은 ETL과 같은 `S3_BUCKET_NAME` 환경변수에서 읽도록 자리만 마련했습니다. 이 프로젝트에 Kafka/S3 연동 코드와 설정 바인딩이 아직 없어 현재는 문서화된 설정값이며 실제 동작에는 사용되지 않습니다.
 - 설정을 추가할 때는 이름, 목적, 필수 여부, 기본값, 민감도 및 사용하는 컴포넌트를 문서화합니다.
 - 필수 설정이 누락되거나 잘못된 경우 조기에 확인할 수 있도록 검증합니다. 민감한 값 자체를 오류 메시지나 로그에 기록하지 않습니다.
 - 환경별 프로파일과 비밀 관리 방식은 실제 배포 구조와 운영 요구사항을 확인한 뒤 결정합니다.
@@ -192,17 +213,18 @@ ETL 프로젝트의 저장소 (https://github.com/JoHyungJun/review_data_etl_pip
 ### 아키텍처
 
 - backend 는 애플리케이션 데이터의 영속성과 관리를 담당합니다.
-- ETL 은 리뷰 수집 및 처리 역할을 맡고, 합의된 API 계약으로 Spring 과 연동합니다.
-- 추가 기능 개발 예정으로는 ETL 결과를 Spring 이 받아 데이터베이스에 저장한 후 Kafka 이벤트를 발행하도록 합니다.
+- ETL은 리뷰 수집·가공 후 S3에 결과를 저장하며, Kafka 요청을 소비하고 결과를 Kafka에 발행하는 방향입니다.
+- Spring은 Kafka로 ETL 요청·결과를 주고받고, 승인된 S3 객체 위치에서 결과를 읽어 PostgreSQL에 저장하는 목표 흐름입니다.
+- ETL의 FastAPI 코드는 저장소에 남아 있지만 Spring 연동의 현재 기본 경로로 사용하지 않습니다.
 
 ### 기본 원칙
 
 - 데이터 모델, 트랜잭션 경계, 이벤트 스키마 및 이벤트 발행 방식은 데이터 일관성에 영향을 주므로 개발자 승인 없이 임의로 확정하지 않습니다.
 - 재시도와 중복 이벤트를 어떻게 처리할지 설계합니다.
 - 이벤트 소비자는 중복 이벤트 또는 재처리 가능성을 고려합니다.
-- 멱등성, 재시도, DLQ 및 outbox 적용 여부는 요구사항과 대안을 비교한 뒤 결정합니다.
+- ETL 요청 발행은 DB와 Kafka 사이의 신뢰성을 위해 transactional outbox를 사용하는 설계를 선택했습니다. 결과 수신은 DB 트랜잭션 완료 후 offset commit과 멱등 처리를 적용합니다. 재시도 소진 시 DLT/복구 절차를 별도 정의하며, 저장 후 발행 이벤트는 후속 설계에서 outbox 포함 방식을 정합니다.
 - 이벤트 계약에는 이벤트 목적, 스키마, 식별자, 호환성 및 발행 시점을 명확히 합니다.
-- PostgreSQL, Kafka, 오브젝트 스토리지 및 향후 RAG/vector 관련 구성은 승인된 설계에 따라 도입합니다. 이 문서만으로 특정 라이브러리나 패턴이 채택되었다고 간주하지 않습니다.
+- Kafka와 S3는 ETL 연동 방향으로 결정되었지만 Spring 의존성, AWS 인증, bucket/key 전달 방식 및 소비 신뢰성 설정은 구현 전에 구체화합니다. PostgreSQL 및 향후 RAG/vector 관련 구성은 승인된 설계에 따라 도입합니다.
 
 
 
@@ -343,9 +365,10 @@ ETL 프로젝트의 저장소 (https://github.com/JoHyungJun/review_data_etl_pip
 
 `develop`이나 `main`에서 직접 기능 작업을 하지 않습니다. 브랜치를 바꾸기 전 작업 트리가 깨끗한지 확인하며, 사용자 변경이 남아 있으면 안전하게 보존하는 방법을 먼저 정합니다.
 
-### API request/response 및 ETL 연동
+### Kafka request/response 및 ETL 연동
 
-- ETL 연동의 현재 확인 계약은 §5의 `POST /pipeline` 요청·응답 필드 및 오류 응답을 기준으로 합니다. Python 구현 방식 자체는 Spring 컨벤션으로 채택하지 않습니다.
-- 개발자가 승인한 예정 계약으로, ETL 구현 시 `final_output_path`는 로컬 파일 경로가 아닌 S3 경로(URI)를 가리킵니다. 현재 ETL `develop` 코드에서 경로가 문자열로 반환된다는 사실과, 향후 S3 URI로 정한다는 이 결정을 구분해 기록합니다.
-- Spring은 `final_output_path`를 받은 뒤 S3 객체 접근으로 해석하는 것을 목표로 합니다. Bucket/key 구성, 인증·권한, 객체 보존/정리, 다운로드 방식, URI 형식 및 실패·재시도 규칙은 통합 구현 전에 명세와 검증 테스트로 확정합니다.
-- request/response DTO, JSON 필드명, 날짜·시간 직렬화, nullable 여부, 성공/오류 상태 코드는 ETL 계약과 일치시킵니다. Spring 사용자 API의 응답 포맷과 예외 응답은 별도 계약이며 ETL 응답을 그대로 노출하지 않습니다.
+- ETL Kafka 현재 계약의 기준은 §5에 기록한 `develop` 커밋이며, 작업 시작 시 최신 코드에서 topic, DTO, 설정과 S3 산출 형식을 다시 확인합니다.
+- Spring 요청 producer는 `pipeline-request`에 `job_id`와 `payload`를 포함한 UTF-8 JSON을 발행하고, 결과 consumer는 `pipeline-response`에서 `job_id`, 처리 status, payload를 읽는 방향입니다. ETL record의 `job_id`는 child별 Kafka 상관관계 ID로 사용하고 Spring DB의 전체 수집 `job_id`와 연결해 보존하는 방안을 권장합니다. 이 Kafka ID를 S3 key에 넣지 않으며 ETL local 실행에서도 요구하지 않습니다.
+- ETL 코드의 현재 `final_output_path`는 S3 bucket을 포함하지 않는 경로 문자열입니다. Spring 환경변수 bucket과 결합할지, ETL이 full `s3://bucket/key` URI를 발행하도록 변경할지는 별도 계약 결정을 기록합니다.
+- S3 접근 권한, 객체 보존/정리, Parquet schema, 메시지 상관관계·중복·재처리 정책은 실제 계약을 확인하고 확정합니다.
+- Spring 사용자 REST API의 요청/응답과 오류 계약은 ETL Kafka payload와 별도로 정의합니다.
