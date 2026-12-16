@@ -10,7 +10,11 @@
 
 - 저장소 기본 브랜치는 `main`, 기능 통합 브랜치는 `develop`이다. 작업 브랜치는 최신 `develop`에서 만들고, 작업 단위가 병합된 뒤 로컬 `develop`을 fast-forward pull한 다음 다음 브랜치를 시작한다.
 - Java 21, Spring Boot 및 Gradle Wrapper 기반의 최소 프로젝트 골격이 있다.
-- Spring 코드는 애플리케이션 시작 클래스와 컨텍스트 로딩 테스트만 포함한다. 사용자 API, 서비스, 데이터 모델, 저장소 계층, Kafka/S3 연동 코드와 이에 필요한 의존성은 아직 없다. `application.yaml`에는 향후 연동 설정 초안만 기록한다.
+- 회원가입 API 초안은 `POST /api/v1/users`로 email/password를 받고 성공 시 사용자 ID, email, 생성 시각을 반환한다. email은 trim 후 소문자로 저장하며 중복 사전 확인과 DB UNIQUE 제약을 둔다.
+- 사용자 PK는 애플리케이션에서 생성하는 UUID로 정했다. 계정 ID 외부 노출 및 향후 분산 생성 가능성을 고려했으며, 큰 키 크기와 UUIDv4의 인덱스 locality 비용은 수용한다. UUID가 샤딩 자체를 해결하지는 않는다.
+- 회원 기능은 `user/api/controller`, `user/api/dto`, `user/api/exception`, `user/application`, `user/domain`, `user/infrastructure/persistence`, `user/config`로 역할을 나눈다. 예외 처리기는 기능별 API 패키지에 둔다.
+- 회원 DB는 PostgreSQL과 Spring Data JPA를 사용하고 schema는 Flyway migration으로 관리한다. Hibernate는 `validate` 모드다. `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`로 연결을 설정하며 비밀번호 해싱은 Spring Security Crypto의 delegating password encoder를 사용한다. 전체 Spring Security 필터, 로그인 및 authorization은 후속이다.
+- Spring 애플리케이션은 기존 시작 클래스에 더해 사용자 회원가입 REST API, JPA 저장소, PostgreSQL 설정 및 Flyway 초기 migration을 포함한다. 회원가입은 email/password 입력을 검증하고 비밀번호 해시를 저장한다. 로그인·인증/인가와 사용자-tenant 연결은 아직 구현하지 않는다.
 - Python ETL의 이번 확인 기준은 `develop` 커밋 `18a798d26912ccb440cd5cf7e156bc33d50fb293`이다. 기본 deploy 진입점은 Kafka이며 FastAPI 모듈도 유지된다.
 - ETL Kafka 기본 topic은 `pipeline-request`와 `pipeline-response`다. 요청은 `job_id`와 `payload`를 포함하고, 응답은 최상위 `job_id`, `status`, `payload`와 플랫폼별 결과를 포함한다.
 - ETL은 S3에 Parquet을 저장한다. 현재 성공 결과의 `final_output_path`는 bucket이 빠진 object key다. 현재 key는 `S3_ROOT_PATH / shopping_mall_name / platform / period / filename`이며 같은 key의 기존 Parquet과 병합한다. 프로젝트에서는 가입 시 받은 `shopping_mall_name` 문자열을 tenant 식별자로 사용해 경로도 tenant/platform/기간을 나타내도록 한다.
@@ -135,14 +139,14 @@ UNIQUE `(shopping_mall_name, platform, review_id)`는 날짜 조회를 효율화
 
 각 단계는 하나 이상의 작은 Issue/PR로 나눈다. 단계 완료를 위해 불필요한 추상화나 모든 미래 기능의 기반을 미리 구현하지 않는다.
 
-## 첫 작업 단위: 요구사항 및 ETL/S3 계약 확정
+## 첫 작업 단위: 회원가입 기반과 이후 수집 계약
 
-현재는 Kafka 메시지·데이터 모델·S3 파일 계약이 일부 미정이므로 첫 작업은 첫 수직 기능의 요구사항과 연동 계약을 확정하는 것이다. 이는 구현 전에 필요한 계약을 확인하는 작업이며, Python ETL 코드는 개발자가 직접 수정한다.
+현재 첫 작업은 사용자 회원가입 및 PostgreSQL 저장 기반이다. 수집 기능 구현에 앞서 Kafka 메시지·리뷰 데이터 모델·S3 파일 계약의 미결 사항을 별도로 확정한다. Python ETL 코드는 개발자가 직접 수정한다.
 
 ### 정리할 항목
 
 1. **첫 수집 범위**: 현재 지원 플랫폼은 Ably와 Coupang이나, 첫 사용자 시나리오, 쇼핑몰 입력 단위 및 기간 제한은 미정이다.
-2. **회원·테넌트 인증**: 회원가입은 우선 단순 사용자 등록으로 구현하고 사용자-tenant 관계는 후속 작업으로 둔다. tenant를 도입할 때 `shopping_mall_name` 규칙을 적용한다.
+2. **회원·테넌트 인증**: 회원가입은 우선 단순 사용자 등록으로 구현하고 사용자-tenant 관계는 후속 작업으로 둔다. 로그인·인증/인가는 별도 작업으로 둔다.
 3. **수집 coverage**: 정확한 원 요청 시각과 ETL 일 단위 범위 저장, 리뷰 row 존재 판정의 한계, 늦게 도착한 리뷰 재수집, 동시 요청 처리 및 잠금 전략을 결정한다. child 단위는 누락 연속 구간으로 정했다.
 4. **요청/job 상태 모델**: DB 공유 수집 `job_id`, DB 행 ID/`parent_id`, ETL child 상관관계 ID, 날짜별 누락 플랫폼 집합으로 묶는 child 단위, 상태값/전이, parent 집계 규칙, 재시도 금지 및 최종 실패·상태 보존 정책을 정한다.
 5. **데이터 식별·스키마**: 복합 유일 키의 물리 PK 적용 여부, 충돌 시 감사·갱신 동작, 미래 export 스키마 확장 방식을 결정한다.
@@ -171,7 +175,7 @@ UNIQUE `(shopping_mall_name, platform, review_id)`는 날짜 조회를 효율화
 
 - 첫 수직 기능의 사용자 REST API 범위와 API 응답이 작업 접수 또는 완료를 뜻하는지.
 - Spring 패키지 구조를 계층별 또는 기능별로 둘지.
-- PostgreSQL 모델, 리뷰 식별·중복 기준, 스키마 마이그레이션 도구.
+- 리뷰 PostgreSQL 모델, 리뷰 식별·중복 기준. 사용자 테이블은 JPA와 Flyway migration을 사용한다.
 - Kafka Java 의존성 및 클라이언트 선택, broker/TLS/SASL 설정, topic 환경별 운영 규칙.
 - Kafka 요청/응답 key, parent/child 상관관계 ID, consumer group, ack/commit, timeout, 재시도, 중복 처리 및 DLT 복구 정책.
 - S3 자격 증명, Parquet schema 및 보존·정리 정책, 그리고 같은 key를 재사용하는 ETL 동작을 요청별 S3 객체로 바꿀지 여부.

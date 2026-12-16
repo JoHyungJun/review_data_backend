@@ -44,7 +44,7 @@
 
 - 기본 패키지는 `dev.reviewdata.backend`입니다.
 - Spring Boot 시작 클래스는 기본 패키지 아래에 있습니다.
-- Controller, Service, Repository, Domain, DTO 등의 구체적인 패키지 구조는 아직 확립되지 않았습니다.
+- 회원 기능은 기능 우선 패키지 `dev.reviewdata.backend.user` 아래에서 역할별 하위 패키지를 사용합니다: `api.controller`, `api.dto`, `api.exception`, `application`, `domain`, `infrastructure.persistence`, `config`.
 
 ### 기본 컨벤션
 
@@ -55,6 +55,8 @@
   - **계층별 구조**: Controller, Service, Repository 등 기술 계층을 기준으로 구성합니다. 계층을 찾기 쉽지만 하나의 기능에 관련된 코드가 여러 패키지에 분산될 수 있습니다.
   - **기능별 구조**: 리뷰 등 기능을 기준으로 구성하고 필요한 계층을 내부에 배치합니다. 기능 응집도를 높일 수 있지만 기능 간 의존 규칙을 정해야 합니다.
 - 첫 기능의 요구사항과 예상 확장 범위를 바탕으로 구조를 제안하고, 프로젝트 전반에 영향을 주는 선택은 개발자 승인 후 적용합니다.
+- 최상위는 기능 중심으로 구성하고 각 기능 안에서 역할별 하위 패키지를 둡니다. Controller와 API DTO/예외 처리는 `api` 아래, use case/service는 `application`, 업무 모델과 업무 예외는 `domain`, DB·외부 시스템 adapter는 `infrastructure`, Spring 설정은 `config`에 둡니다. 단순한 기능은 필요한 하위 패키지만 만들고 불필요한 빈 계층을 만들지 않습니다.
+- 의존성은 API에서 application으로 흐르게 하고 domain은 Spring 웹/DB adapter에 직접 의존하지 않도록 합니다. 계층 사이에 interface/port를 추가할 때는 여러 구현·테스트 격리 등 구체적인 이유가 있을 때만 둡니다.
 
 
 
@@ -72,6 +74,7 @@
 - 같은 개념 및 용어에는 프로젝트 전체에서 일관된 용어를 사용합니다.
 - 주석, docstring 과 같은 설명 및 문서의 경우에도 통일성 있는 규칙을 사용합니다.
 - 기존 프로젝트에 포매터나 정적 분석 설정이 있다면 이를 우선합니다. 새로운 도구를 도입하려면 별도 검토가 필요합니다.
+- Lombok은 이 프로젝트에서 사용하지 않으며 새 의존성으로 추가하지 않습니다. Lombok 자체가 보편적으로 안티패턴이라는 뜻은 아니지만, 작은 Java record/생성자/접근자는 명시 코드로 충분하고 애너테이션 처리와 생성 코드의 동작을 IDE·빌드에서 추적해야 하는 비용이 추가됩니다. DTO는 가능하면 `record`를 쓰고, Entity는 필요한 접근자와 생성 경로를 명시합니다. JPA 기본 생성자는 `protected`로 두며 전체 필드 `@AllArgsConstructor`나 `@Data`에 의존하지 않습니다. 프로젝트에서 반복 boilerplate가 실제 문제로 커지면 별도 검토합니다.
 
 
 
@@ -144,6 +147,9 @@ Python ETL 연동 정보를 갱신할 때는 저장소 `https://github.com/JoHyu
 - 외부 시스템 오류를 처리할 때는 재시도 가능성과 중복 실행의 위험을 함께 고려합니다.
 - 공통 예외 계층, 사용자 HTTP 오류 응답 및 Kafka 실패 메시지 처리는 각 경계의 계약을 정할 때 결정합니다.
 - 커스텀 예외 클래스를 활용할 수 있으며, 예외 메세지에 개발자가 명확히 이해할 수 있도록 정보를 담아야 합니다.
+- 예외 handler는 전역 하나로 모으지 않고 기능/도메인별 `@RestControllerAdvice`로 관리합니다. HTTP 변환 규칙은 해당 기능의 `api.exception`에 두며, 다른 기능으로 공유가 실제 필요해질 때 공통 응답 요소만 추출합니다.
+- DB 무결성 예외는 발생한 제약을 식별한 뒤 대응합니다. 모든 `DataIntegrityViolationException`을 특정 필드 중복으로 변환하지 않습니다. 중복 이메일은 사전 확인을 사용자 친화적 응답에 사용하되, 동시 요청 race는 이름이 확인된 email UNIQUE 제약 위반만 `409 Conflict`로 변환합니다. 다른 제약 위반은 별도 오류로 처리하고 원인을 보존합니다.
+- 중복 이메일 동시 등록에서 발생한 DB 오류는 constraint name `uk_app_users_email`을 확인한 경우에만 `DuplicateUserEmailException`으로 변환합니다. 다른 무결성 오류는 원인 예외를 보존해 다시 던집니다.
 
 
 
@@ -173,6 +179,8 @@ Python ETL 연동 정보를 갱신할 때는 저장소 `https://github.com/JoHyu
 - ETL Kafka 배포에서 확인된 설정명은 `KAFKA_BOOTSTRAP_SERVERS`, `S3_BUCKET_NAME`, `S3_ROOT_PATH`, `S3_SENTIMENT_MODEL_URI`입니다. Spring 측 변수명은 별도 설정으로 관리하고 실제 배포 환경과 맞춥니다.
 - `application.yaml`의 `app.integration.etl.kafka` 항목은 ETL의 현재 topic 이름을 반영한 연동 설정 초안입니다. bootstrap 주소 기본값은 로컬 `localhost:9092`, topic 기본값은 ETL 코드와 동일하며, Spring 응답 consumer group의 `review-data-backend` 기본값은 ETL consumer와 분리하기 위한 제안입니다. 결과 bucket은 ETL과 같은 `S3_BUCKET_NAME` 환경변수에서 읽도록 자리만 마련했습니다. 이 프로젝트에 Kafka/S3 연동 코드와 설정 바인딩이 아직 없어 현재는 문서화된 설정값이며 실제 동작에는 사용되지 않습니다.
 - 설정을 추가할 때는 이름, 목적, 필수 여부, 기본값, 민감도 및 사용하는 컴포넌트를 문서화합니다.
+- 사용자 저장소 연결은 `DB_URL` (기본 `jdbc:postgresql://localhost:5432/review_data`), `DB_USERNAME` (기본 `review_data`), `DB_PASSWORD` (기본 빈 값) 환경변수로 설정합니다. PostgreSQL driver는 runtime 의존성입니다.
+- 사용자 PK는 애플리케이션이 생성하는 UUID로 확정합니다. 계정 ID가 API에 노출되고, 향후 복제·분할된 저장소에서도 중앙 sequence 조정 없이 생성 가능한 식별자가 필요할 수 있기 때문입니다. UUID는 BIGINT보다 키와 인덱스가 크고 UUIDv4는 쓰기 위치가 무작위여서 인덱스 locality가 낮습니다. 현재 계정 테이블 규모와 분산 생성의 단순성을 고려해 이 비용을 수용합니다. UUID만으로 샤드 라우팅·데이터 정합성·접근 제어가 해결되는 것은 아니며, 실제 샤딩은 별도의 shard key/라우팅 설계가 필요합니다. 다른 테이블의 ID 전략까지 UUID로 일반화하지 않습니다.
 - 필수 설정이 누락되거나 잘못된 경우 조기에 확인할 수 있도록 검증합니다. 민감한 값 자체를 오류 메시지나 로그에 기록하지 않습니다.
 - 환경별 프로파일과 비밀 관리 방식은 실제 배포 구조와 운영 요구사항을 확인한 뒤 결정합니다.
 - 환경변수, secret manager 등 구체적인 비밀 관리 수단을 미리 확정하지 않습니다.
@@ -224,7 +232,8 @@ ETL 프로젝트의 저장소 (https://github.com/JoHyungJun/review_data_etl_pip
 - 이벤트 소비자는 중복 이벤트 또는 재처리 가능성을 고려합니다.
 - ETL 요청 발행은 DB와 Kafka 사이의 신뢰성을 위해 transactional outbox를 사용하는 설계를 선택했습니다. 결과 수신은 DB 트랜잭션 완료 후 offset commit과 멱등 처리를 적용합니다. 재시도 소진 시 DLT/복구 절차를 별도 정의하며, 저장 후 발행 이벤트는 후속 설계에서 outbox 포함 방식을 정합니다.
 - 이벤트 계약에는 이벤트 목적, 스키마, 식별자, 호환성 및 발행 시점을 명확히 합니다.
-- Kafka와 S3는 ETL 연동 방향으로 결정되었지만 Spring 의존성, AWS 인증, bucket/key 전달 방식 및 소비 신뢰성 설정은 구현 전에 구체화합니다. PostgreSQL 및 향후 RAG/vector 관련 구성은 승인된 설계에 따라 도입합니다.
+- 사용자 저장을 위해 Spring Data JPA, PostgreSQL driver 및 Flyway를 도입했습니다. 사용자 테이블은 `src/main/resources/db/migration`의 migration으로 만들고 Hibernate schema 동작은 `validate`로 설정합니다. 비밀번호 저장에는 Spring Security Crypto의 delegating password encoder를 사용하지만, 전체 Spring Security authentication/authorization은 아직 구현하지 않았습니다.
+- Kafka와 S3는 ETL 연동 방향으로 결정되었지만 AWS 인증, bucket/key 전달 방식 및 소비 신뢰성 설정은 구현 전에 구체화합니다. 리뷰 스키마 및 향후 RAG/vector 관련 구성은 승인된 설계에 따라 도입합니다.
 
 
 
